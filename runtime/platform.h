@@ -109,6 +109,7 @@ void plat_adpf_stats(PlatAdpfStats *out);
 // A new thread back on every core: threads inherit the creating thread's affinity, and the presenting thread is
 // pinned to the fastest cores (platform/android.c)
 void plat_thread_unpin(void);
+uint64_t plat_render_reserved_mask(void);  // (fork) LARECOMP_RENDER_EXCLUSIVE: the render thread's cores, else 0
 #endif
 #endif
 

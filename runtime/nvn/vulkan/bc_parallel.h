@@ -128,6 +128,7 @@ static inline uint64_t vk_bc_select_fast_cpus(const long *mhz, int n, uint64_t a
 
 #ifdef __ANDROID__
 extern void plat_thread_unpin(void) __attribute__((weak));
+extern uint64_t plat_render_reserved_mask(void) __attribute__((weak));  // (fork: LARECOMP_RENDER_EXCLUSIVE)
 
 static inline bool vk_bc_read_affinity_mask(pid_t pid, uint64_t *mask_out) {
     unsigned long allowed[16] = {0};
@@ -196,6 +197,11 @@ static inline void vk_bc_worker_setup(int threads) {
     vk_bc_read_max_freqs(allowed_mask, mhz);
     uint64_t fast = vk_bc_select_fast_cpus(mhz, 64, allowed_mask, threads);
     uint64_t target = fast ? fast : (allowed_mask != cur_mask ? allowed_mask : 0);
+    if (plat_render_reserved_mask) {  // (fork) the render thread's core for it alone, if two or more are left
+        uint64_t res = plat_render_reserved_mask();
+        uint64_t base = target ? target : allowed_mask;
+        if (res && (base & res) && vk_bc_popcount64(base & ~res) >= 2) target = base & ~res;
+    }
     if (target && target != cur_mask) {
         unsigned long mask[16] = {0};
         if (sizeof(unsigned long) == 8) {

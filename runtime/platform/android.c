@@ -1018,6 +1018,8 @@ JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nati
     input_raw_pad_axes(dev, lx, ly, rx, ry, lt, rt, hx, hy);
 }
 
+static void diag_tick(float batt_temp_c, float watts, int thermal, float headroom, int plugged);  // (fork: [diag] lines)
+
 JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeDeviceStats(JNIEnv *env, jclass cls, jfloat batt_temp_c,
                                                                             jfloat batt_pct, jfloat watts, jint thermal,
                                                                             jfloat headroom, jint plugged) {
@@ -1047,6 +1049,7 @@ JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nati
         LOG("[power] %.2f W battery %.1f C soc %.1f C cpu %.0f%% mhz %s thermal %d headroom %.2f frame %llu ab %d\n", watts,
             batt_temp_c, s.soc_temp_c, s.cpu_pct, mhz, thermal, headroom, (unsigned long long)renderer_present_count(), vk_ab(NULL));
     }
+    diag_tick(batt_temp_c, watts, thermal, headroom, plugged);
 }
 
 static uint64_t read_u64(const char *path) {
@@ -1137,6 +1140,153 @@ void plat_device_stats(PlatDeviceStats *out) {
     }
 }
 
+// ---- [diag] (fork): every 10 s (from the activity's once-a-second device stats) one look at what limits the frame
+// rate: Android's thermal status and headroom, the battery, each CPU cluster's clock now and its cap, memory, and the
+// busiest threads of this process - each one's share of one core over the interval and the core it last ran on.
+// LARECOMP_DIAG=0: off; LARECOMP_DIAG=<n>: every n seconds. Reads only this process's own /proc files and cpufreq.
+#define DIAG_MAXT 256
+typedef struct { int tid, cpu; uint64_t ticks; char name[20]; } DiagThread;
+static void diag_tick(float batt_temp_c, float watts, int thermal, float headroom, int plugged) {
+    static int every = -1, tick;
+    if (every < 0) {
+        const char *e = getenv("LARECOMP_DIAG");
+        every = e ? atoi(e) : 10;
+        if (every < 0) every = 0;
+    }
+    if (!every || ++tick % every) return;
+    find_sources();
+    static bool topo_logged;
+    if (!topo_logged) {
+        topo_logged = true;
+        char buf[320] = {0};
+        int n = 0;
+        for (int c = 0; c < 16 && n < (int)sizeof buf - 24; c++) {
+            char path[96];
+            snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
+            uint64_t k = read_u64(path);
+            if (k) n += snprintf(buf + n, sizeof buf - n, " cpu%d=%llu", c, (unsigned long long)(k / 1000));
+        }
+        LOG("[diag] cores (top MHz):%s - a line every %d s (LARECOMP_DIAG=0: off)\n", buf, every);
+    }
+    // each cluster's clock now and its cap (scaling_max_freq: what thermal throttling lowers)
+    char now[96] = {0}, cap[96] = {0};
+    int a = 0, b = 0;
+    for (int i = 0; i < g_npolicy && a < (int)sizeof now - 12 && b < (int)sizeof cap - 12; i++) {
+        char p[112];
+        snprintf(p, sizeof p, "%s", g_policy[i]);
+        uint64_t cur = read_u64(p) / 1000, mx = 0;
+        char *s = strstr(p, "scaling_cur_freq");
+        if (s) {
+            memcpy(s, "scaling_max_freq", 16);  // (the same length)
+            mx = read_u64(p) / 1000;
+        }
+        a += snprintf(now + a, sizeof now - a, "%s%llu", i ? "/" : "", (unsigned long long)cur);
+        b += snprintf(cap + b, sizeof cap - b, "%s%llu", i ? "/" : "", (unsigned long long)mx);
+    }
+    uint32_t rss = 0, avail = 0;
+    FILE *f = fopen("/proc/self/status", "re");
+    if (f) {
+        char line[256];
+        while (fgets(line, sizeof line, f)) if (!strncmp(line, "VmRSS:", 6)) rss = (uint32_t)(atoll(line + 6) / 1024);
+        fclose(f);
+    }
+    if ((f = fopen("/proc/meminfo", "re"))) {
+        char line[256];
+        while (fgets(line, sizeof line, f)) if (!strncmp(line, "MemAvailable:", 13)) avail = (uint32_t)(atoll(line + 13) / 1024);
+        fclose(f);
+    }
+    char soc[24] = "n/a";
+    if (g_tzone[0]) snprintf(soc, sizeof soc, "%.1f C", (double)read_u64(g_tzone) / 1000.0);
+    LOG("[diag] thermal %d headroom %.2f | battery %.1f C %s %.2f W | soc %s | MHz now %s caps %s | RAM free %u MB, ours %u MB\n",
+        thermal, headroom, batt_temp_c, plugged ? "charging" : "on battery", watts, soc, now, cap, avail, rss);
+
+    // the threads: CPU time since the last look (utime + stime, fields 14-15) and the last core (field 39)
+    static DiagThread prev[DIAG_MAXT];
+    static int nprev;
+    static uint64_t prev_ns;
+    static DiagThread cur[DIAG_MAXT];  // (static: off the activity thread's stack)
+    int ncur = 0;
+    DIR *d = opendir("/proc/self/task");
+    if (d) {
+        for (struct dirent *e; (e = readdir(d)) && ncur < DIAG_MAXT;) {
+            int tid = atoi(e->d_name);
+            if (tid <= 0) continue;
+            char path[64], buf[600] = {0};
+            snprintf(path, sizeof path, "/proc/self/task/%d/stat", tid);
+            int fd = open(path, O_RDONLY | O_CLOEXEC);
+            if (fd < 0) continue;
+            ssize_t n = read(fd, buf, sizeof buf - 1);
+            close(fd);
+            if (n <= 0) continue;
+            char *l = strchr(buf, '('), *r = strrchr(buf, ')');
+            if (!l || !r || r <= l || !r[1]) continue;
+            int len = (int)(r - l - 1);
+            if (len > (int)sizeof cur[0].name - 1) len = (int)sizeof cur[0].name - 1;
+            memcpy(cur[ncur].name, l + 1, (size_t)len);
+            cur[ncur].name[len] = 0;
+            unsigned long long ut = 0, st = 0;
+            int cpu = -1, field = 3;
+            for (char *tok = r + 2; *tok && field <= 39; field++) {
+                if (field == 14) ut = strtoull(tok, NULL, 10);
+                else if (field == 15) st = strtoull(tok, NULL, 10);
+                else if (field == 39) cpu = atoi(tok);
+                char *sp = strchr(tok, ' ');
+                if (!sp) break;
+                tok = sp + 1;
+            }
+            cur[ncur].tid = tid;
+            cur[ncur].cpu = cpu;
+            cur[ncur].ticks = ut + st;
+            ncur++;
+        }
+        closedir(d);
+    }
+    uint64_t ns = plat_now_ns();
+    long hz = sysconf(_SC_CLK_TCK);
+    if (prev_ns && ns > prev_ns && hz > 0) {
+        double secs = (ns - prev_ns) / 1e9;
+        // by name (a pool of workers is one entry): the summed share, the count, the busiest one's core
+        struct { char name[20]; double pct, top; int count, cpu; } g[48];
+        int ng = 0;
+        for (int i = 0; i < ncur; i++) {
+            uint64_t before = cur[i].ticks;  // (a thread new since the last look: from its start, at most the interval)
+            for (int j = 0; j < nprev; j++)
+                if (prev[j].tid == cur[i].tid) { before = prev[j].ticks; break; }
+            double pct = cur[i].ticks > before ? (double)(cur[i].ticks - before) / hz / secs * 100.0 : 0;
+            int k = 0;
+            while (k < ng && strcmp(g[k].name, cur[i].name)) k++;
+            if (k == ng) {
+                if (ng == 48) continue;
+                memcpy(g[ng].name, cur[i].name, sizeof g[ng].name);
+                g[ng].pct = g[ng].top = 0;
+                g[ng].count = 0;
+                g[ng].cpu = cur[i].cpu;
+                ng++;
+            }
+            g[k].pct += pct;
+            g[k].count++;
+            if (pct > g[k].top) g[k].top = pct, g[k].cpu = cur[i].cpu;
+        }
+        char out[480] = {0};
+        int o = 0;
+        for (int shown = 0; shown < 10 && o < (int)sizeof out - 48; shown++) {
+            int best = -1;
+            for (int k = 0; k < ng; k++)
+                if (g[k].pct >= 1.0 && (best < 0 || g[k].pct > g[best].pct)) best = k;
+            if (best < 0) break;
+            if (g[best].count > 1)
+                o += snprintf(out + o, sizeof out - o, " %s x%d %.0f%%@%d", g[best].name, g[best].count, g[best].pct, g[best].cpu);
+            else
+                o += snprintf(out + o, sizeof out - o, " %s %.0f%%@%d", g[best].name, g[best].pct, g[best].cpu);
+            g[best].pct = -1;
+        }
+        LOG("[diag] threads (%% of one core over %.0f s @ last core):%s\n", secs, o ? out : " (none busy)");
+    }
+    memcpy(prev, cur, sizeof(DiagThread) * (size_t)ncur);
+    nprev = ncur;
+    prev_ns = ns;
+}
+
 // ---- ADPF (Android Dynamic Performance Framework, API 33+): the presenting thread's work per frame against its
 // target. Android's governor otherwise keeps a thread that works ~65% of each 60 fps frame on a middling clock (or
 // core), and a frame with more of the game's work than usual (2-3x in places) overran: the overworld fell back to its
@@ -1188,6 +1338,21 @@ static void uclamp_min_thread(void) {
 // RAM only (vulkan/exec.c vk_low_ram). This fork: on by default on every phone with a faster cluster - on a Pixel 9a
 // (Tensor G4: 1 x X4 3.1 GHz, 3 x A720, 4 x A520; Mali-G715, global memory through CPU copies on the render thread)
 // the time at the full 20 fps went from 49% to 72% (2026-12-13). LARECOMP_RENDER_BIG=0: off.
+// (fork) LARECOMP_RENDER_EXCLUSIVE=1 (a test): the render thread's cores for it alone - see plat_thread_unpin
+static _Atomic uint64_t g_render_mask;  // the render thread's cores, once pinned
+static int render_exclusive(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_RENDER_EXCLUSIVE");
+        on = e && atoi(e) > 0;
+    }
+    return on;
+}
+uint64_t plat_render_reserved_mask(void) {  // (also vulkan/bc_parallel.h: the BC decoders' own cores)
+    uint64_t m = atomic_load(&g_render_mask);  // (0 until the render thread is pinned: the settings are read by then)
+    return m && render_exclusive() ? m : 0;
+}
+
 void plat_render_thread_pin(void) {
     const char *e = getenv("LARECOMP_RENDER_BIG");
     if (e && !atoi(e)) return;
@@ -1213,12 +1378,35 @@ void plat_render_thread_pin(void) {
         }
     if (!best || k == 0 || k == n) return;
     int r = sched_setaffinity(0, sizeof set, &set);
-    LOG("[android] render thread on the %d fastest cores (%ld MHz): %s\n", k, best / 1000, r ? strerror(errno) : "ok");
+    uint64_t bits = 0;
+    for (int c = 0; c < n && c < 64; c++)
+        if (CPU_ISSET(c, &set)) bits |= 1ull << c;
+    if (!r) atomic_store(&g_render_mask, bits);
+    LOG("[android] render thread on the %d fastest cores (%ld MHz): %s%s\n", k, best / 1000, r ? strerror(errno) : "ok",
+        !r && render_exclusive() ? " - kept for it alone (LARECOMP_RENDER_EXCLUSIVE)" : "");
 }
 
 void plat_thread_unpin(void) {
     if (g_pinned) sched_setaffinity(0, sizeof g_all_cores, &g_all_cores);
     uclamp_min_thread();
+    // LARECOMP_RENDER_EXCLUSIVE: a thread that starts after the render thread was pinned keeps off its cores (when at
+    // least two others are left), so the game's workers, the shader compilers and the decoders don't share them
+    uint64_t res = plat_render_reserved_mask();
+    if (!res) return;
+    cpu_set_t cur, want;
+    if (sched_getaffinity(0, sizeof cur, &cur)) return;
+    CPU_ZERO(&want);
+    int left = 0, dropped = 0;
+    for (int c = 0; c < 64; c++)
+        if (CPU_ISSET(c, &cur)) {
+            if (res & (1ull << c)) dropped++;
+            else { CPU_SET(c, &want); left++; }
+        }
+    if (!dropped || left < 2) return;
+    int r = sched_setaffinity(0, sizeof want, &want);
+    static atomic_int moved;
+    int m = atomic_fetch_add(&moved, 1);
+    if (m < 3 || r) LOG("[android] a thread kept off the render thread's core (%d so far): %s\n", m + 1, r ? strerror(errno) : "ok");
 }
 
 static void pin_to_fastest_cores(void) {

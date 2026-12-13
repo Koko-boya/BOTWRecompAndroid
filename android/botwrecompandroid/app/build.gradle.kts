@@ -43,7 +43,7 @@ android {
         create("standard") {
             dimension = "package"
             applicationId = "com.botwrecomp.android"
-            versionNameSuffix = "-koko1"
+            versionNameSuffix = "-koko2"
             manifestPlaceholders["appLabel"] = "BOTWRecompAndroid"
         }
         create("antutu") {
