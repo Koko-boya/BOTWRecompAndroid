@@ -1,0 +1,69 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      NDK_VERSION: 30.0.16248370
+      CMAKE_VERSION: 3.30.4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          lfs: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install SDK parts, NDK and tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build cmake python3 xz-utils
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "ndk;$NDK_VERSION" "cmake;$CMAKE_VERSION" "platforms;android-36" "build-tools;36.0.0" > /dev/null
+          echo "ANDROID_NDK=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_LINUX=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Cache built dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            android/deps/src
+            android/deps/out
+          key: deps-${{ env.NDK_VERSION }}-${{ hashFiles('android/deps/*.sh', 'android/deps/*.patch') }}
+
+      - name: Build dependencies (SDL, shaderc, opus)
+        run: bash android/deps/build_deps.sh
+
+      - name: Build FFmpeg
+        run: |
+          if [ ! -f android/deps/out/lib/libavformat.so ]; then bash android/deps/build_ffmpeg.sh; fi
+
+      - name: Build the on-phone game-code builder (Python, Zig, Unicorn)
+        run: bash android/deps/build_gen_deps.sh
+
+      - name: Use the fork's fixed signing key
+        run: |
+          mkdir -p ~/.android
+          cp .github/debug.keystore ~/.android/debug.keystore
+
+      - name: Build the APK
+        working-directory: android/botwrecompandroid
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleStandardRelease
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: BOTWRecompAndroid-${{ github.sha }}
+          path: android/botwrecompandroid/app/build/outputs/apk/standard/release/*.apk
+          retention-days: 14
