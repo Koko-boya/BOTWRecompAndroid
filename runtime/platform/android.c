@@ -1184,12 +1184,13 @@ static void uclamp_min_thread(void) {
 
 // The render thread (vulkan/async.c, ours: no part of the game's job system that LARECOMP_PIN broke) on the fastest
 // cores. Left to the scheduler on a Galaxy Tab A9+ (Snapdragon 695: 2 x A78, 6 x A55) it sat on a little core,
-// 90 ms a frame translating the world, while the game's thread had a big one (2026-11-08). Default: on low RAM
-// (vulkan/exec.c vk_low_ram - the weak phones); LARECOMP_RENDER_BIG=1 / 0.
+// 90 ms a frame translating the world, while the game's thread had a big one (2026-11-08). Upstream default: on low
+// RAM only (vulkan/exec.c vk_low_ram). This fork: on by default on every phone with a faster cluster - on a Pixel 9a
+// (Tensor G4: 1 x X4 3.1 GHz, 3 x A720, 4 x A520; Mali-G715, global memory through CPU copies on the render thread)
+// the time at the full 20 fps went from 49% to 72% (2026-12-13). LARECOMP_RENDER_BIG=0: off.
 void plat_render_thread_pin(void) {
     const char *e = getenv("LARECOMP_RENDER_BIG");
-    extern bool vk_low_ram(void);
-    if (e ? !atoi(e) : !vk_low_ram()) return;
+    if (e && !atoi(e)) return;
     long best = 0, mhz[64] = {0};
     int n = 0;
     for (int c = 0; c < 64; c++) {
